@@ -71,7 +71,7 @@ typedef enum {
 } SoniclearScreen;
 
 typedef enum {
-    SoniclearCustomEventDone = 100,
+    SoniclearCustomEventDone = 100, // low byte; bits 8+ carry the scan generation
 } SoniclearCustomEvent;
 
 // Set-usage entry is in minutes; the LE16 counter caps at 65535 s = 1092 min.
@@ -88,6 +88,8 @@ typedef struct {
     SoniclearOp op;
     uint16_t write_seconds; // for write ops (drawing the target)
     uint16_t confirm_seconds; // pending write target (confirm screen)
+    uint16_t ref_life; // rated life the usage % of a target is shown against (0 = default)
+    uint8_t probe_resolved; // lock probe: live resolved-page count (from the poller)
     uint16_t life_pct; // Set-life screen: selected rated-life multiplier (100-300%)
     uint8_t type_sel; // Set-type screen: selected brush-head type byte (0x01-0x16)
     char confirm_title[20]; // pending write label (confirm screen)
@@ -125,6 +127,10 @@ typedef struct {
     uint8_t pending_uid[7]; // restore: the head the record belongs to
     bool pending_uid_set;
     uint8_t last_type; // type byte of the last full read (write ops do not re-read it)
+    uint16_t last_life; // rated life of the last read head (0 = none yet -> default)
+    // Bumped on every scan start and cancel. The Done event carries the generation it was
+    // sent for, so a Done queued just before a cancel can never end a newer scan.
+    uint16_t scan_gen;
     SoniclearOp pending_op; // which write op the confirm screen will launch
     // Lock-probe accumulation across runs (resolved pages persist; only NO-ANSWER re-probed)
     uint8_t probe_acc[SONICLEAR_PAGE_COUNT];
@@ -149,12 +155,6 @@ static void soniclear_draw_bar(Canvas* canvas, int x, int y, int w, int h, unsig
     canvas_draw_frame(canvas, x, y, w, h);
     int fill = ((w - 2) * (int)pct) / 100;
     if(fill > 0) canvas_draw_box(canvas, x + 1, y + 1, fill, h - 2);
-}
-
-// Seconds -> percent of the default rated life (capped at 100). Used for targets.
-static unsigned soniclear_pct(uint16_t seconds) {
-    unsigned p = (100u * seconds) / SONICLEAR_LIFE_SECONDS;
-    return p > 100u ? 100u : p;
 }
 
 // Seconds -> percent of a given family life. `cap` clamps to 100 (for the bar).
@@ -374,7 +374,7 @@ static void soniclear_work_draw(Canvas* canvas, void* model) {
                 line,
                 sizeof(line),
                 "New counter: %u%% (%umin)",
-                soniclear_pct(m->confirm_seconds),
+                soniclear_pct_life(m->confirm_seconds, m->ref_life, true),
                 m->confirm_seconds / 60u);
             canvas_draw_str(canvas, 2, 26, line);
         }
@@ -397,13 +397,7 @@ static void soniclear_work_draw(Canvas* canvas, void* model) {
         canvas_draw_str(canvas, 2, 26, "Brush base flat on");
         canvas_draw_str(canvas, 2, 36, "Flipper, hold still.");
         if(m->op == SoniclearOpProbe) {
-            unsigned res = 0;
-            for(uint8_t p = SONICLEAR_PROBE_FIRST; p <= SONICLEAR_PROBE_LAST; p++) {
-                if(m->res.probe[p] == SoniclearProbeWritable ||
-                   m->res.probe[p] == SoniclearProbeLocked)
-                    res++;
-            }
-            snprintf(line, sizeof(line), "Resolved %u/36  hold", res);
+            snprintf(line, sizeof(line), "Resolved %u/36  hold", m->probe_resolved);
             canvas_draw_str(canvas, 2, 48, line);
         } else if(m->op == SoniclearOpWriteLife) {
             char dur[12];
@@ -421,7 +415,7 @@ static void soniclear_work_draw(Canvas* canvas, void* model) {
                     line,
                     sizeof(line),
                     "Target: %u%% (%umin)",
-                    soniclear_pct(m->write_seconds),
+                    soniclear_pct_life(m->write_seconds, m->ref_life, true),
                     m->write_seconds / 60u);
                 canvas_draw_str(canvas, 2, 48, line);
             }
@@ -725,9 +719,12 @@ static bool soniclear_parse_record(
 
 /* --------------------------------- worker glue ------------------------------ */
 
+// Runs on the poller thread. scan_gen is only changed by the GUI thread while no poller
+// runs (before start / after the joining stop), so reading it here is race-free.
 static void soniclear_on_done(void* context) {
     SoniclearApp* app = context;
-    view_dispatcher_send_custom_event(app->view_dispatcher, SoniclearCustomEventDone);
+    view_dispatcher_send_custom_event(
+        app->view_dispatcher, ((uint32_t)app->scan_gen << 8) | SoniclearCustomEventDone);
 }
 
 static void soniclear_timer_cb(void* context) {
@@ -737,8 +734,10 @@ static void soniclear_timer_cb(void* context) {
         SoniclearWorkModel * m,
         {
             m->anim++;
-            // live progress for the looping lock probe (poller fills app->result as it goes)
-            if(app->op == SoniclearOpProbe) m->res = app->result;
+            // live progress for the looping lock probe; never read app->result here, the
+            // poller thread is still writing it
+            if(app->op == SoniclearOpProbe)
+                m->probe_resolved = soniclear_poller_probe_progress(app->poller);
         },
         true);
 }
@@ -747,6 +746,7 @@ static void soniclear_start_scan(
     SoniclearApp* app, SoniclearOp op, uint16_t write_seconds, uint16_t write_life) {
     app->op = op;
     app->write_seconds = write_seconds;
+    app->scan_gen++;
     with_view_model(
         app->work,
         SoniclearWorkModel * m,
@@ -754,6 +754,8 @@ static void soniclear_start_scan(
             m->screen = SoniclearScreenScanning;
             m->op = op;
             m->write_seconds = write_seconds;
+            m->ref_life = app->last_life;
+            m->probe_resolved = 0;
             m->saved = false;
             m->details = false;
             m->anim = 0;
@@ -791,6 +793,7 @@ static void soniclear_confirm_write(
             m->screen = SoniclearScreenConfirm;
             m->op = op;
             m->confirm_seconds = value;
+            m->ref_life = app->last_life;
             strncpy(m->confirm_title, title, sizeof(m->confirm_title) - 1);
             m->confirm_title[sizeof(m->confirm_title) - 1] = '\0';
         },
@@ -829,23 +832,19 @@ static void soniclear_open_set_type(SoniclearApp* app) {
 
 static bool soniclear_custom_event_cb(void* context, uint32_t event) {
     SoniclearApp* app = context;
-    if(event != SoniclearCustomEventDone) return false;
+    if((event & 0xFFu) != SoniclearCustomEventDone) return false;
+    // A Done from an older scan (queued just before the user cancelled it): ignore it -- no
+    // sound, no save, no screen change, and above all do not stop the current scan.
+    if((event >> 8) != (uint32_t)app->scan_gen) return true;
 
     furi_timer_stop(app->timer);
     soniclear_poller_stop(app->poller); // joins the poller thread -> result is stable
 
-    // A Done queued just before the user cancelled with Back: the scan is abandoned, so no
-    // sound, no save and no screen change.
-    bool scanning = false;
-    with_view_model(
-        app->work,
-        SoniclearWorkModel * m,
-        { scanning = (m->screen == SoniclearScreenScanning); },
-        false);
-    if(!scanning) return true;
-
     SoniclearResult* r = &app->result;
-    if(app->op == SoniclearOpRead && r->present && r->valid) app->last_type = r->type_byte;
+    if(app->op == SoniclearOpRead && r->present && r->valid) {
+        app->last_type = r->type_byte;
+        app->last_life = r->life_seconds;
+    }
     if(app->op == SoniclearOpWriteType && r->verify_ok) app->last_type = r->type_byte;
     // A refused password ends the probe early: its map is not trustworthy, never keep it.
     bool probe_done = (app->op == SoniclearOpProbe) && r->probe_ok && !r->auth_rejected;
@@ -891,8 +890,10 @@ static bool soniclear_custom_event_cb(void* context, uint32_t event) {
 
 static void soniclear_number_done(void* context, int32_t number) {
     SoniclearApp* app = context;
-    int32_t s = app->usage_by_percent ?
-                    (int32_t)((int64_t)number * SONICLEAR_LIFE_SECONDS / 100) : // % -> seconds
+    // % is relative to the last read head's rated life (the default before any read), the
+    // same basis the confirm / scanning screens show the target against.
+    int64_t life = app->last_life ? app->last_life : SONICLEAR_LIFE_SECONDS;
+    int32_t s = app->usage_by_percent ? (int32_t)((int64_t)number * life / 100) : // % -> s
                     number * 60; // minutes -> seconds
     if(s < 0) s = 0;
     if(s > 65535) s = 65535;
@@ -990,9 +991,7 @@ static bool soniclear_work_input(InputEvent* event, void* context) {
             soniclear_poller_stop(app->poller);
             app->save_after_read = false;
             app->decode_after_read = false;
-            // leave the scanning screen so a Done event already queued is ignored
-            with_view_model(
-                app->work, SoniclearWorkModel * m, { m->screen = SoniclearScreenResult; }, false);
+            app->scan_gen++; // a Done event already queued for this scan is now stale
         }
         view_dispatcher_switch_to_view(app->view_dispatcher, SoniclearViewSubmenu);
         return true;

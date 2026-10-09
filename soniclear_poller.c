@@ -32,6 +32,9 @@ struct SoniclearPoller {
     bool expect_uid_set;
     bool probe_started; // OpProbe loop: identity has been read once, pwd known
     uint16_t probe_windows; // OpProbe loop: coupling windows consumed so far
+    // OpProbe: resolved-page count, published for the UI's live progress. A single byte is
+    // read/written atomically, so the GUI never has to touch the poller-owned result.
+    volatile uint8_t probe_resolved;
     SoniclearResult* result;
     SoniclearPollerDone done;
     void* context;
@@ -339,7 +342,8 @@ static const uint8_t k_probe_order[] = {33, 36, 31, 32, 34, 35, 37, 38, 39, 16, 
 // number of pages still unresolved. Resolved pages are never re-probed, so calling this once
 // per coupling window across the probe loop fills the map in. Writing identical bytes changes
 // nothing on the tag.
-static unsigned soniclear_probe_session(MfUltralightPoller* poller, SoniclearResult* r) {
+static unsigned
+    soniclear_probe_session(SoniclearPoller* instance, MfUltralightPoller* poller, SoniclearResult* r) {
     bool auth_valid = soniclear_open_auth(poller, r);
     for(int pass = 0; pass < SONICLEAR_PROBE_PASSES; pass++) {
         bool all_done = true;
@@ -366,6 +370,7 @@ static unsigned soniclear_probe_session(MfUltralightPoller* poller, SoniclearRes
             unresolved++;
         }
     }
+    instance->probe_resolved = (uint8_t)(sizeof(k_probe_order) - unresolved);
     return unresolved;
 }
 
@@ -402,7 +407,7 @@ static NfcCommand soniclear_poller_callback(NfcGenericEventEx event, void* conte
     // and spend each coupling window purely on probing more pages. The poller keeps polling,
     // so every re-coupling of the head advances the map until it is complete (or capped).
     if(is_probe && instance->probe_started) {
-        unsigned unresolved = soniclear_probe_session(poller, r);
+        unsigned unresolved = soniclear_probe_session(instance, poller, r);
         if(unresolved == 0 || r->auth_rejected ||
            ++instance->probe_windows >= SONICLEAR_PROBE_MAX_WINDOWS) {
             soniclear_probe_finalize(r);
@@ -451,7 +456,7 @@ static NfcCommand soniclear_poller_callback(NfcGenericEventEx event, void* conte
         }
         r->did_write = true;
         instance->probe_started = true;
-        unsigned unresolved = soniclear_probe_session(poller, r);
+        unsigned unresolved = soniclear_probe_session(instance, poller, r);
         if(unresolved == 0 || r->auth_rejected ||
            ++instance->probe_windows >= SONICLEAR_PROBE_MAX_WINDOWS) {
             soniclear_probe_finalize(r);
@@ -481,6 +486,7 @@ void soniclear_poller_start(
     instance->write_life = write_life;
     instance->probe_started = false;
     instance->probe_windows = 0;
+    instance->probe_resolved = 0;
     instance->result = result;
     instance->done = done;
     instance->context = context;
@@ -499,6 +505,11 @@ void soniclear_poller_seed_probe(
     } else {
         instance->probe_seeded = false;
     }
+}
+
+uint8_t soniclear_poller_probe_progress(SoniclearPoller* instance) {
+    furi_assert(instance);
+    return instance->probe_resolved;
 }
 
 void soniclear_poller_expect_uid(SoniclearPoller* instance, const uint8_t* uid) {

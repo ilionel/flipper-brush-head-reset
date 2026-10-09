@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.14
+- **No more cross-thread read of the result.** The live "Resolved N/36" progress of the
+  lock probe now comes from a counter the poller publishes, instead of the GUI timer
+  copying the result struct while the poller thread was still writing it.
+- **Stale "done" events can no longer end a newer scan.** Each scan has a generation
+  number carried by its Done event; a Done queued just before a cancel (Back) is
+  ignored even if a new scan has already started.
+- **Usage % uses the head's own rated life.** The Set usage % input and the target %
+  shown on the confirm / scanning screens are relative to the last read head's rated
+  life (the nominal ~3-month life before any read) — the same basis as the read screen.
+- `make test` now also cross-checks the C and Python password implementations on 500
+  deterministic vectors, and fails if `soniclear_i.h` and `application.fam` disagree
+  on the version.
+
 ## 1.13
 - **Lockout safety: a refused password is never re-sent.** Any PWD_AUTH error other
   than a timeout / lost tag is now treated as a genuine rejection and latched; the

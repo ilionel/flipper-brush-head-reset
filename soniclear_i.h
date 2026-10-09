@@ -3,7 +3,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-#define SONICLEAR_VERSION "1.13"
+#define SONICLEAR_VERSION "1.14"
 
 // ~3-month rated life: 0x5460 = 21600 s = 180 x 2-min sessions, the wear total at
 // which a smart toothbrush handle starts asking for a replacement head.
