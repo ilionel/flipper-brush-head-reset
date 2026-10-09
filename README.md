@@ -22,7 +22,7 @@ Grab the `.fap` for your firmware from the [**latest release**](../../releases/l
 `official-release`, `official-dev`, `unleashed` or `momentum` — copy it to
 `SD Card / apps / NFC` (via [qFlipper](https://docs.flipper.net/qflipper) or the SD card),
 then open **Apps → NFC → Brush Head Reset**. A step-by-step project page is published with
-GitHub Pages from [`docs/`](docs/) (URL: `https://github.com/ilionel/flipper-brush-head-reset/blob/master/docs`).
+GitHub Pages from [`docs/`](docs/): <https://ilionel.github.io/flipper-brush-head-reset/>.
 
 ## What it does
 
@@ -36,11 +36,18 @@ with the head's own per-head password — can write it back to a value of your c
   gauge (% and minutes) and the computed password. Press **Right** for a detail page
   (UID, MFG, raw seconds, PWD); **OK** saves the read to the SD card.
 - **Reset to new** — set the counter back to 0%.
-- **Save / Restore** — store a read to the SD card and write it back later.
+- **Save / Restore** — store a read to the SD card and write it back later. Restore only
+  writes to the head the record was saved from (the UID is checked before authenticating).
 - **Advanced**
+  - **Set life** — try to reprogram the rated-life field (page 33). Locked on every head
+    tested so far, so in practice this is a lock diagnostic.
+  - **Change type** — rewrite the brush-head type byte (page 31, writable and reversible).
   - **Set usage %** / **Set usage min** — write any target you want.
   - **Password calc** — compute a head's password from its UID + MFG code (offline).
   - **Models** — list the brush-head families the app recognises.
+  - **Head fields** — decode the raw on-tag fields (type, rated life, last intensity/mode).
+  - **Lock probe** — map which pages are writable vs locked by writing each page's own
+    bytes back (nothing changes on the tag).
 - **About**.
 
 ### Model / brand database
@@ -127,11 +134,13 @@ auth resets that counter. This app is built so the limit is never reachable:
 - The password is **computed** from the head (UID + MFG), never guessed.
 - A write authenticates **once**. A transport error (timeout / lost coupling)
   never reaches the tag, so it does not count toward the limit — only these are
-  retried automatically. A genuine *key rejection* (the tag answered "no") is
-  **never** retried.
-- So in normal use you will see at most coupling retries ("No tag answer"),
-  which are harmless. "Password rejected" should never appear on a supported
-  head; if it does, stop and check the UID/MFG rather than retrying blindly.
+  retried. Any other auth error is treated as a genuine *key rejection* (the tag
+  answered "no"): the operation stops at once and nothing re-sends the password —
+  this includes the multi-window **Lock probe**.
+- So in normal use you will see at most coupling retries ("No tag answer",
+  "Hold still, retry"), which are harmless. **"Password rejected" / "STOP - do not
+  retry"** should never appear on a supported head; if it does, do **not** try
+  again (each attempt is one of the 3 strikes) — check the UID/MFG instead.
 
 ## Disclaimer
 

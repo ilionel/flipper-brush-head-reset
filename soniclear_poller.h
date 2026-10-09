@@ -33,5 +33,10 @@ void soniclear_poller_start(
 // only if the freshly read UID matches `uid`; call before soniclear_poller_start.
 void soniclear_poller_seed_probe(SoniclearPoller* instance, const uint8_t* seed, const uint8_t* uid);
 
+// Restrict the next write op to the head with this 7-byte UID (NULL = any head). On a
+// mismatch nothing is authenticated or written and result->uid_mismatch is set. Call before
+// soniclear_poller_start.
+void soniclear_poller_expect_uid(SoniclearPoller* instance, const uint8_t* uid);
+
 // Stop and join the running operation (safe to call once per start).
 void soniclear_poller_stop(SoniclearPoller* instance);

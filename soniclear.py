@@ -76,6 +76,23 @@ def parse_record(path):
     return fields
 
 
+def _uid(s):
+    """Parse a UID; anything but exactly 7 bytes would give a wrong password."""
+    uid = _hexbytes(s)
+    if len(uid) != 7:
+        raise ValueError(f"UID must be 7 bytes, got {len(uid)}")
+    return uid
+
+
+def _life(s):
+    """Rated life from a record; out-of-range values fall back to the default (as the app)."""
+    try:
+        v = int(s)
+    except (TypeError, ValueError):
+        return LIFE
+    return v if 600 <= v < 0xFFFF else LIFE
+
+
 def mfg_from_pages(pages):
     # pages 33-35 = 12 bytes; the algo uses bytes [2..11] (skip the 2-byte prefix)
     raw = pages[33] + pages[34] + pages[35]
@@ -132,7 +149,11 @@ def main():
     if args.uid:
         if not args.mfg:
             ap.error("--uid also needs --mfg")
-        report(_hexbytes(args.uid), list(args.mfg.encode()), None)
+        try:
+            uid = _uid(args.uid)
+        except ValueError as e:
+            ap.error(f"--uid: {e}")
+        report(uid, list(args.mfg.encode()), None)
         return
 
     if not args.file:
@@ -142,16 +163,16 @@ def main():
     try:
         rec = parse_record(args.file)
         if rec is not None:
-            uid = _hexbytes(rec["UID"])
+            uid = _uid(rec["UID"])
             mfg = list(rec["MFG"].encode())
             seconds = int(rec["Seconds"]) if "Seconds" in rec else None
-            life = int(rec["Life"]) if rec.get("Life") else LIFE
+            life = _life(rec.get("Life"))
             report(uid, mfg, seconds, life=life, family=rec.get("Family"))
             if rec.get("Date"):
                 print(f'Saved  : {rec["Date"]}')
             return
         uid, pages = parse_nfc(args.file)
-        if uid is None or COUNTER_PAGE not in pages:
+        if uid is None or len(uid) != 7 or COUNTER_PAGE not in pages:
             ap.error(f"{args.file}: not a usable NTAG213 dump (need UID + page {COUNTER_PAGE})")
         p = pages[COUNTER_PAGE]
         report(uid, mfg_from_pages(pages), p[0] | (p[1] << 8), p)

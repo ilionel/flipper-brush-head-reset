@@ -3,13 +3,14 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-#define SONICLEAR_VERSION "1.12"
+#define SONICLEAR_VERSION "1.13"
 
 // ~3-month rated life: 0x5460 = 21600 s = 180 x 2-min sessions, the wear total at
 // which a smart toothbrush handle starts asking for a replacement head.
 #define SONICLEAR_LIFE_SECONDS 21600u
 
-// NTAG213 page holding the wear counter (bytes 0-1 = brushing seconds LE16; 2-3 = 02 00).
+// NTAG213 page holding the wear counter (bytes 0-1 = brushing seconds LE16; byte 2 = last
+// intensity, byte 3 = last brush mode -- preserved on every write).
 #define SONICLEAR_COUNTER_PAGE 36u
 
 // NTAG213 page holding the rated-life field. Bytes 0-1 = rated brushing seconds LE16;
@@ -81,6 +82,10 @@ typedef struct {
     uint8_t probe[SONICLEAR_PAGE_COUNT];
     bool did_write; // a write (reset/set) was attempted
     bool auth_ok;
+    // The tag ANSWERED the PWD_AUTH with a refusal (not a timeout): the password is wrong for
+    // this head. Every further attempt burns one of the 3 AUTHLIM strikes -> never retry.
+    bool auth_rejected;
+    bool uid_mismatch; // restore: the placed head is not the one the record was saved from
     bool write_ok;
     bool verify_ok;
     const char* message; // optional status / error text

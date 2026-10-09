@@ -122,6 +122,9 @@ typedef struct {
     bool decode_after_read; // Advanced "Head fields": show the decoded-fields screen
     uint16_t pending_seconds; // write target awaiting confirmation
     uint16_t pending_life; // restore: rated-life to write alongside the counter (0 = none)
+    uint8_t pending_uid[7]; // restore: the head the record belongs to
+    bool pending_uid_set;
+    uint8_t last_type; // type byte of the last full read (write ops do not re-read it)
     SoniclearOp pending_op; // which write op the confirm screen will launch
     // Lock-probe accumulation across runs (resolved pages persist; only NO-ANSWER re-probed)
     uint8_t probe_acc[SONICLEAR_PAGE_COUNT];
@@ -521,6 +524,13 @@ static void soniclear_work_draw(Canvas* canvas, void* model) {
                  (m->op == SoniclearOpRestore)   ? "Restore OK" :
                  (m->write_seconds == 0)         ? "Reset OK -> 0%" :
                                                    "Write OK";
+        } else if(r->uid_mismatch) {
+            st = r->message;
+            hint = "Place the saved head";
+        } else if(r->auth_rejected) {
+            // the tag answered "no": each retry burns one of its 3 lockout strikes
+            st = r->message;
+            hint = "STOP - do not retry";
         } else if(r->write_ok) {
             st = "Written, verify failed";
             hint = "Re-read to check";
@@ -530,8 +540,8 @@ static void soniclear_work_draw(Canvas* canvas, void* model) {
             st = r->message ? r->message : "Write failed";
             hint = r->message ? NULL : "Hold still, retry";
         } else {
-            // auth failed: password is correct by construction, so this is coupling
-            st = r->message ? r->message : "Auth failed";
+            // no answer to the auth: coupling dropped, nothing counted -> retry is safe
+            st = r->message ? r->message : "No tag answer";
             hint = "Hold still, retry";
         }
         canvas_draw_str(canvas, 2, 55, st);
@@ -546,7 +556,7 @@ static void soniclear_work_draw(Canvas* canvas, void* model) {
 
 /* --------------------------------- save / restore --------------------------- */
 
-static void soniclear_save_record(SoniclearApp* app, const SoniclearResult* r) {
+static bool soniclear_save_record(SoniclearApp* app, const SoniclearResult* r) {
     storage_simply_mkdir(app->storage, SONICLEAR_DIR);
     FuriString* path = furi_string_alloc_printf(
         "%s/soniclear_%02X%02X%02X%02X%02X%02X%02X%s",
@@ -607,6 +617,7 @@ static void soniclear_save_record(SoniclearApp* app, const SoniclearResult* r) {
     furi_string_free(body);
     furi_string_free(path);
     notification_message(app->notifications, ok ? &sequence_success : &sequence_error);
+    return ok;
 }
 
 // Save the full per-page lock-probe map to SD (probe_<UID>.txt). Returns true on success.
@@ -652,14 +663,27 @@ static bool soniclear_save_probe(SoniclearApp* app, const SoniclearResult* r) {
     return ok;
 }
 
+static int soniclear_hex_nibble(char c) {
+    if(c >= '0' && c <= '9') return c - '0';
+    if(c >= 'A' && c <= 'F') return c - 'A' + 10;
+    if(c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
 // Parse a saved record. `seconds` (the wear counter) is required; `life` (the rated-life
 // field to restore alongside it) is optional -- 0 when absent or out of the plausible
 // range, so restoring an old record without a Life line leaves the head's life untouched.
 static bool soniclear_parse_record(
-    SoniclearApp* app, const char* path, uint16_t* seconds, uint16_t* life) {
+    SoniclearApp* app,
+    const char* path,
+    uint16_t* seconds,
+    uint16_t* life,
+    uint8_t uid[7],
+    bool* uid_ok) {
     File* f = storage_file_alloc(app->storage);
     bool ok = false;
     *life = 0;
+    *uid_ok = false;
     if(storage_file_open(f, path, FSAM_READ, FSOM_OPEN_EXISTING)) {
         char buf[256];
         size_t n = storage_file_read(f, buf, sizeof(buf) - 1);
@@ -676,6 +700,22 @@ static bool soniclear_parse_record(
         if(lp) {
             int lv = atoi(lp + 5);
             if(lv >= 600 && lv < 0xFFFF) *life = (uint16_t)lv; // sane rated life only
+        }
+        // The head the record was taken from, so Restore never writes it onto another head.
+        char* up = strstr(buf, "UID:");
+        if(up) {
+            up += 4;
+            while(*up == ' ') up++;
+            *uid_ok = true;
+            for(int i = 0; i < 7 && *uid_ok; i++) {
+                int hi = soniclear_hex_nibble(up[i * 2]);
+                int lo = (hi < 0) ? -1 : soniclear_hex_nibble(up[i * 2 + 1]);
+                if(lo < 0) {
+                    *uid_ok = false;
+                } else {
+                    uid[i] = (uint8_t)((hi << 4) | lo);
+                }
+            }
         }
     }
     storage_file_close(f);
@@ -726,6 +766,9 @@ static void soniclear_start_scan(
         soniclear_poller_seed_probe(app->poller, app->probe_acc, app->probe_uid);
     else
         soniclear_poller_seed_probe(app->poller, NULL, NULL);
+    // A restore only ever applies to the head the record was saved from.
+    soniclear_poller_expect_uid(
+        app->poller, (op == SoniclearOpRestore && app->pending_uid_set) ? app->pending_uid : NULL);
     soniclear_poller_start(
         app->poller, op, write_seconds, write_life, &app->result, soniclear_on_done, app);
     furi_timer_start(app->timer, furi_ms_to_ticks(150));
@@ -739,6 +782,7 @@ static void soniclear_confirm_write(
     app->pending_seconds = value;
     app->pending_life = life;
     app->pending_op = op;
+    app->pending_uid_set = false; // set by the restore handler right after this call
     app->save_after_read = false;
     with_view_model(
         app->work,
@@ -770,7 +814,7 @@ static void soniclear_open_set_life(SoniclearApp* app) {
 // Open the Change-type chooser (Up/Down pick the model, OK -> confirm -> write page 31).
 // Starts at the last-read head's type when known, else the lowest type.
 static void soniclear_open_set_type(SoniclearApp* app) {
-    uint8_t start = app->result.type_byte;
+    uint8_t start = app->last_type;
     if(start < SONICLEAR_TYPE_MIN || start > SONICLEAR_TYPE_MAX) start = SONICLEAR_TYPE_MIN;
     with_view_model(
         app->work,
@@ -790,16 +834,28 @@ static bool soniclear_custom_event_cb(void* context, uint32_t event) {
     furi_timer_stop(app->timer);
     soniclear_poller_stop(app->poller); // joins the poller thread -> result is stable
 
+    // A Done queued just before the user cancelled with Back: the scan is abandoned, so no
+    // sound, no save and no screen change.
+    bool scanning = false;
+    with_view_model(
+        app->work,
+        SoniclearWorkModel * m,
+        { scanning = (m->screen == SoniclearScreenScanning); },
+        false);
+    if(!scanning) return true;
+
     SoniclearResult* r = &app->result;
-    bool probe_done = (app->op == SoniclearOpProbe) && r->probe_ok;
+    if(app->op == SoniclearOpRead && r->present && r->valid) app->last_type = r->type_byte;
+    if(app->op == SoniclearOpWriteType && r->verify_ok) app->last_type = r->type_byte;
+    // A refused password ends the probe early: its map is not trustworthy, never keep it.
+    bool probe_done = (app->op == SoniclearOpProbe) && r->probe_ok && !r->auth_rejected;
     bool good = r->present && r->valid &&
                 (app->op == SoniclearOpRead || probe_done || (r->did_write && r->verify_ok));
     notification_message(app->notifications, good ? &sequence_success : &sequence_error);
 
     bool saved = false;
     if(app->save_after_read && r->present && r->valid) {
-        soniclear_save_record(app, r);
-        saved = true;
+        saved = soniclear_save_record(app, r);
     } else if(probe_done && r->present && r->valid) {
         // r->probe is the merged map (prior resolved pages were seeded in, new ones added);
         // remember it for the next run and persist the full per-page map to SD.
@@ -812,7 +868,7 @@ static bool soniclear_custom_event_cb(void* context, uint32_t event) {
 
     // Pick the result screen: Head fields, the lock-probe map, or the normal result.
     SoniclearScreen screen = SoniclearScreenResult;
-    if(r->present && r->valid && app->op == SoniclearOpProbe) {
+    if(probe_done && r->present && r->valid) {
         screen = SoniclearScreenProbe;
     } else if(app->decode_after_read && r->present && r->valid) {
         screen = SoniclearScreenHeadInfo;
@@ -896,11 +952,15 @@ static void soniclear_handle_restore(SoniclearApp* app) {
     opts.base_path = SONICLEAR_DIR;
     uint16_t seconds = 0;
     uint16_t life = 0;
+    uint8_t uid[7] = {0};
+    bool uid_ok = false;
     if(dialog_file_browser_show(app->dialogs, path, path, &opts) &&
-       soniclear_parse_record(app, furi_string_get_cstr(path), &seconds, &life)) {
+       soniclear_parse_record(app, furi_string_get_cstr(path), &seconds, &life, uid, &uid_ok)) {
         // Restore both the wear counter and (when the record carries one) the rated life,
         // so a backup taken before Set-life fully returns the head to its saved state.
         soniclear_confirm_write(app, SoniclearOpRestore, seconds, life, "Restore");
+        memcpy(app->pending_uid, uid, sizeof(app->pending_uid));
+        app->pending_uid_set = uid_ok;
     }
     furi_string_free(path);
 }
@@ -928,6 +988,11 @@ static bool soniclear_work_input(InputEvent* event, void* context) {
         if(screen == SoniclearScreenScanning) {
             furi_timer_stop(app->timer);
             soniclear_poller_stop(app->poller);
+            app->save_after_read = false;
+            app->decode_after_read = false;
+            // leave the scanning screen so a Done event already queued is ignored
+            with_view_model(
+                app->work, SoniclearWorkModel * m, { m->screen = SoniclearScreenResult; }, false);
         }
         view_dispatcher_switch_to_view(app->view_dispatcher, SoniclearViewSubmenu);
         return true;
@@ -989,8 +1054,8 @@ static bool soniclear_work_input(InputEvent* event, void* context) {
         }
         if(screen == SoniclearScreenResult && valid_read) {
             // a plain Read result: OK saves the record to SD
-            soniclear_save_record(app, &app->result);
-            with_view_model(app->work, SoniclearWorkModel * m, { m->saved = true; }, true);
+            bool ok = soniclear_save_record(app, &app->result);
+            with_view_model(app->work, SoniclearWorkModel * m, { m->saved = ok; }, true);
             return true;
         }
     }

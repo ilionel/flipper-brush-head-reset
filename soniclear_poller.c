@@ -28,6 +28,8 @@ struct SoniclearPoller {
     uint8_t probe_seed[SONICLEAR_PAGE_COUNT]; // prior probe map to resume (OpProbe)
     uint8_t probe_seed_uid[7];
     bool probe_seeded;
+    uint8_t expect_uid[7]; // write ops: refuse to touch any other head (restore)
+    bool expect_uid_set;
     bool probe_started; // OpProbe loop: identity has been read once, pwd known
     uint16_t probe_windows; // OpProbe loop: coupling windows consumed so far
     SoniclearResult* result;
@@ -95,7 +97,9 @@ static bool soniclear_read_identity(MfUltralightPoller* poller, SoniclearResult*
     bool mfg_digits = true;
     for(int i = 0; i < 6; i++)
         if(mfg[i] < '0' || mfg[i] > '9') mfg_digits = false;
-    r->valid = mfg_digits && (r->intensity <= 2) && (r->mode <= 4);
+    // Intensity/mode are NOT part of the check: a newer handle using a value we do not know
+    // must not make the head un-resettable (they are preserved verbatim on write anyway).
+    r->valid = mfg_digits;
     bool tag_life_ok = r->valid && tag_life >= 600u && tag_life < 0xFFFFu;
 
     soniclear_pwd_compute(r->uid, mfg, sizeof(mfg), r->pwd);
@@ -150,6 +154,10 @@ static bool soniclear_read_identity(MfUltralightPoller* poller, SoniclearResult*
 // the firmware's own poller wrapper, not by this function). A successful auth also clears
 // the tag's failed-attempt (AUTHLIM) counter. We never retry the auth, so the 3-strikes
 // permanent lock can never be reached. Returns true and sets r->auth_ok on success.
+//
+// Any failure that is not a plain "no answer" (timeout / tag gone) is treated as a REFUSAL
+// and latched in r->auth_rejected: callers must then never send another PWD_AUTH. This errs
+// on the safe side -- a garbled answer aborts the operation instead of risking a strike.
 static bool soniclear_open_auth(MfUltralightPoller* poller, SoniclearResult* r) {
     MfUltralightPollerAuthContext auth;
     memset(&auth, 0, sizeof(auth));
@@ -157,12 +165,14 @@ static bool soniclear_open_auth(MfUltralightPoller* poller, SoniclearResult* r) 
 
     MfUltralightError err = mf_ultralight_poller_auth_pwd(poller, &auth);
     if(err != MfUltralightErrorNone) {
-        // The password is computed (correct), so a failure here is almost always a
-        // coupling drop, not a real rejection. We do not retry the auth, so re-placing
-        // and trying again is safe. Timeout/NotPresent == the tag never answered.
-        r->message = (err == MfUltralightErrorTimeout || err == MfUltralightErrorNotPresent) ?
-                         "No tag answer" :
-                         "Auth failed";
+        // Timeout/NotPresent == the tag never answered: no AUTHLIM strike, re-placing and
+        // trying again is safe. Anything else means the tag answered "no".
+        if(err == MfUltralightErrorTimeout || err == MfUltralightErrorNotPresent) {
+            r->message = "No tag answer";
+        } else {
+            r->message = "Password rejected";
+            r->auth_rejected = true;
+        }
         return false;
     }
     r->auth_ok = true;
@@ -298,6 +308,7 @@ static void soniclear_write_restore(
 static uint8_t
     soniclear_probe_once(MfUltralightPoller* poller, SoniclearResult* r, uint8_t p, bool* auth_valid) {
     if(!*auth_valid) {
+        if(r->auth_rejected) return SoniclearProbeNoAnswer; // never re-send a refused PWD
         *auth_valid = soniclear_open_auth(poller, r); // re-confirm after a drop
         if(!*auth_valid) return SoniclearProbeNoAnswer;
     }
@@ -337,6 +348,7 @@ static unsigned soniclear_probe_session(MfUltralightPoller* poller, SoniclearRes
             if(r->probe[p] == SoniclearProbeWritable || r->probe[p] == SoniclearProbeLocked) {
                 continue; // already resolved -> never re-probe it
             }
+            if(r->auth_rejected) break; // password refused -> stop sending anything
             uint8_t s = soniclear_probe_once(poller, r, p, &auth_valid);
             if(s == SoniclearProbeWritable || s == SoniclearProbeLocked) {
                 r->probe[p] = s;
@@ -344,7 +356,7 @@ static unsigned soniclear_probe_session(MfUltralightPoller* poller, SoniclearRes
                 all_done = false;
             }
         }
-        if(all_done) break;
+        if(all_done || r->auth_rejected) break;
         if(!auth_valid) break; // coupling gone for this window -> let the loop wait for the next
     }
     unsigned unresolved = 0;
@@ -391,7 +403,8 @@ static NfcCommand soniclear_poller_callback(NfcGenericEventEx event, void* conte
     // so every re-coupling of the head advances the map until it is complete (or capped).
     if(is_probe && instance->probe_started) {
         unsigned unresolved = soniclear_probe_session(poller, r);
-        if(unresolved == 0 || ++instance->probe_windows >= SONICLEAR_PROBE_MAX_WINDOWS) {
+        if(unresolved == 0 || r->auth_rejected ||
+           ++instance->probe_windows >= SONICLEAR_PROBE_MAX_WINDOWS) {
             soniclear_probe_finalize(r);
             if(instance->done) instance->done(instance->context);
             return NfcCommandStop;
@@ -417,6 +430,12 @@ static NfcCommand soniclear_poller_callback(NfcGenericEventEx event, void* conte
         if(!r->message) r->message = r->present ? "Read error" : "Not an NTAG";
     } else if(!r->valid) {
         r->message = "Unknown tag layout";
+    } else if(
+        instance->op != SoniclearOpRead && instance->expect_uid_set &&
+        memcmp(r->uid, instance->expect_uid, sizeof(r->uid)) != 0) {
+        // Checked BEFORE any auth: a record from another head is never applied.
+        r->uid_mismatch = true;
+        r->message = "Wrong head (UID)";
     } else if(instance->op == SoniclearOpWrite) {
         soniclear_write_counter(poller, r, instance->write_seconds);
     } else if(instance->op == SoniclearOpWriteLife) {
@@ -433,7 +452,8 @@ static NfcCommand soniclear_poller_callback(NfcGenericEventEx event, void* conte
         r->did_write = true;
         instance->probe_started = true;
         unsigned unresolved = soniclear_probe_session(poller, r);
-        if(unresolved == 0 || ++instance->probe_windows >= SONICLEAR_PROBE_MAX_WINDOWS) {
+        if(unresolved == 0 || r->auth_rejected ||
+           ++instance->probe_windows >= SONICLEAR_PROBE_MAX_WINDOWS) {
             soniclear_probe_finalize(r);
             if(instance->done) instance->done(instance->context);
             return NfcCommandStop;
@@ -478,6 +498,16 @@ void soniclear_poller_seed_probe(
         instance->probe_seeded = true;
     } else {
         instance->probe_seeded = false;
+    }
+}
+
+void soniclear_poller_expect_uid(SoniclearPoller* instance, const uint8_t* uid) {
+    furi_assert(instance);
+    if(uid) {
+        memcpy(instance->expect_uid, uid, sizeof(instance->expect_uid));
+        instance->expect_uid_set = true;
+    } else {
+        instance->expect_uid_set = false;
     }
 }
 

@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.13
+- **Lockout safety: a refused password is never re-sent.** Any PWD_AUTH error other
+  than a timeout / lost tag is now treated as a genuine rejection and latched; the
+  operation stops at once. Previously the **Lock probe** re-authenticated after every
+  failure (up to once per page, over up to 50 coupling windows), so a head whose
+  password did not match could have hit the 3-strikes permanent lock.
+- The write result now separates **"Password rejected" / "STOP - do not retry"** from
+  **"No tag answer" / "Hold still, retry"** (it used to suggest retrying either way).
+- **Restore checks the UID.** A record is only written to the head it was saved from;
+  any other head is refused before authenticating ("Wrong head (UID)").
+- **"Saved to SD"** is only shown when the file was actually written.
+- Cancelling a scan with Back no longer lets a just-finished result play a sound,
+  auto-save or switch screens afterwards.
+- A head is no longer rejected as "Unknown tag layout" for an unknown last
+  intensity/mode value (validity keys on the MFG date only; bytes are still preserved).
+- **Change type** starts from the type of the last read head even after a write.
+- Host tool: `--uid` / record UIDs must be 7 bytes; an invalid `Life:` in a record
+  falls back to the default instead of crashing.
+- CI runs the host tests (`make test`); README lists every Advanced item.
+
 ## 1.12
 - **Set life moved to Advanced** (it is a niche/experimental write, and the lock
   probe confirmed page 33 is locked on these heads, so it rarely succeeds) — the
