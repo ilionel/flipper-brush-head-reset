@@ -42,12 +42,16 @@ with the head's own per-head password — can write it back to a value of your c
   - **Set life** — try to reprogram the rated-life field (page 33). Locked on every head
     tested so far, so in practice this is a lock diagnostic.
   - **Change type** — rewrite the brush-head type byte (page 31, writable and reversible).
-  - **Set usage %** / **Set usage min** — write any target you want.
+  - **Set usage %** / **Set usage min** — write any target you want. The % is relative
+    to the rated life of the **last head read** this session (the nominal ~3 months before
+    any read), so read the head first if heads with different lives are around.
   - **Password calc** — compute a head's password from its UID + MFG code (offline).
   - **Models** — list the brush-head families the app recognises.
   - **Head fields** — decode the raw on-tag fields (type, rated life, last intensity/mode).
   - **Lock probe** — map which pages are writable vs locked by writing each page's own
-    bytes back (nothing changes on the tag).
+    bytes back (the data does not change). As with any EEPROM write, losing the field in
+    the middle of a page write can in principle leave that page corrupted, writable pages
+    included (31 = type, 36 = counter): hold the head still and save it first.
 - **About**.
 
 ### Model / brand database
@@ -55,7 +59,9 @@ with the head's own per-head password — can write it back to a value of your c
 Each head stores an NDEF URL identifying its ecosystem. On a read, the app matches
 that URL against a small registry (`soniclear_models.c`) to show the **family name**
 (e.g. *Sonicare BrushSync*) and to use that family's **rated life** for an accurate
-usage percentage. Unknown heads still work and show their raw MFG code.
+usage percentage. Unknown heads can still be **read** (they show their raw MFG code), but
+every write is refused **before any password is sent** unless the head's NDEF URL is in the
+registry: a foreign NTAG213 would otherwise take a lockout strike from a wrong password.
 
 Adding a brand is one table row — a unique substring of its NDEF URL, a friendly
 name and the rated brushing life in seconds. Contributions welcome.
@@ -122,25 +128,34 @@ python3 soniclear.py --uid 04112233445566 --mfg "010203 99Z"
 3. Lay the **base of the head flat on the back of the Flipper** and **hold it still**
    until the operation finishes. The head's coil is tiny — stable coupling matters,
    especially for a write. Transient coupling drops are retried automatically; if a
-   write still ends with "No tag answer", just reposition and try again (the password
-   is correct by construction, so this is harmless).
+   write still ends with "No tag answer", reposition and try again — up to the limit
+   described in [Safety](#safety-against-permanent-lockout).
 
 ## Safety against permanent lockout
 
 The tag is configured with `AUTHLIM = 3`: after **3 consecutive failed**
 `PWD_AUTH` attempts it locks protected memory **permanently**. A *successful*
-auth resets that counter. This app is built so the limit is never reachable:
+auth resets that counter. A correct password is never refused, so the risk only exists if
+the computed password is wrong for a head (an unknown model, a different algorithm). The
+app limits what such a head can cost:
 
-- The password is **computed** from the head (UID + MFG), never guessed.
-- A write authenticates **once**. A transport error (timeout / lost coupling)
-  never reaches the tag, so it does not count toward the limit — only these are
-  retried. Any other auth error is treated as a genuine *key rejection* (the tag
-  answered "no"): the operation stops at once and nothing re-sends the password —
-  this includes the multi-window **Lock probe**.
-- So in normal use you will see at most coupling retries ("No tag answer",
-  "Hold still, retry"), which are harmless. **"Password rejected" / "STOP - do not
-  retry"** should never appear on a supported head; if it does, do **not** try
-  again (each attempt is one of the 3 strikes) — check the UID/MFG instead.
+- The password is **computed** from the head (UID + MFG), never guessed, and it is only
+  ever sent to a head whose NDEF URL is recognised (see the model registry).
+- A **refusal** (the tag answered "no") stops the operation at once and **blocks that
+  head for good**: its UID is written to `apps_data/soniclear/auth_refused.txt` and no
+  password is ever sent to it again, even after an app restart ("Password rejected" →
+  "STOP - head now blocked", then "Blocked: pwd refused"). Delete that file only once you
+  know why the password was refused.
+- A **timeout** ("No tag answer") usually means the tag never got the command — but it can
+  also hide a refusal whose reply was lost. So until a head's password has been
+  **confirmed** by one successful auth, at most **2** unanswered attempts are allowed per
+  app session ("Blocked: no answer x2" after that; restart the app to try again). That
+  caps the hidden cost at 2 of the 3 strikes. Once the password is confirmed, a timeout
+  cannot be a strike, so re-authenticating after a drop is free (the Lock probe relies on
+  this; before confirmation it makes one attempt per coupling window).
+- The 2-attempt counter lives in memory: it is reset when the app restarts, while the
+  tag's own counter is not. On a supported head this never matters (its password is
+  right); on an unrecognised one no password is sent at all.
 
 ## Disclaimer
 

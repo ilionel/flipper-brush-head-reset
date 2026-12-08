@@ -37,6 +37,10 @@ void soniclear_poller_seed_probe(SoniclearPoller* instance, const uint8_t* seed,
 // thread while the probe runs -- unlike the result struct, which only the poller writes.
 uint8_t soniclear_poller_probe_progress(SoniclearPoller* instance);
 
+// Mark a head (7-byte UID) as having refused its password, e.g. from a list persisted by a
+// previous session: no PWD_AUTH will ever be sent to it. Call only while no scan runs.
+void soniclear_poller_guard_reject(SoniclearPoller* instance, const uint8_t* uid);
+
 // Restrict the next write op to the head with this 7-byte UID (NULL = any head). On a
 // mismatch nothing is authenticated or written and result->uid_mismatch is set. Call before
 // soniclear_poller_start.

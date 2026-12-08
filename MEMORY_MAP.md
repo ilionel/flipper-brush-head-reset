@@ -162,8 +162,11 @@ PWD = byteswap32(c)                            # ((c>>8)&0x00FF00FF) | ((c<<8)&0
 ```
 
 A *successful* auth resets the AUTHLIM fail counter, so as long as the computed password is
-correct the 3-strikes permanent lock can never be reached. Tools here send `PWD_AUTH`
-exactly once and never retry it.
+correct the 3-strikes permanent lock can never be reached. A wrong password, though, costs a
+strike per attempt — including an attempt whose refusal was lost to a coupling drop and
+looks like a timeout. The Flipper app therefore never re-sends a refused password, and
+allows at most 2 unanswered attempts per session before a head's password is confirmed
+(see the README's safety section).
 
 ## Practical summary
 

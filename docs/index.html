@@ -63,7 +63,7 @@
     <li>On the Flipper: <strong>Apps → NFC → Brush Head Reset</strong>.</li>
     <li>Pop the head off the handle, lay its <strong>base flat on the back of the Flipper</strong>, hold still, and pick an action.</li>
   </ol>
-  <p class="note">The head's coil is tiny — stable coupling matters, especially for a write. Transient drops are retried automatically; a write is lockout-safe (the password is computed and sent once, so the tag's 3-strikes permanent lock is never reachable).</p>
+  <p class="note">The head's coil is tiny — stable coupling matters, especially for a write. Transient drops are retried automatically. The tag locks itself for good after 3 wrong passwords, so the app only sends a password to a recognised head, never re-sends one that was refused (the head is then blocked for good), and allows at most 2 unanswered attempts per session before the password has been confirmed once.</p>
 </div></section>
 
 <section><div class="wrap">

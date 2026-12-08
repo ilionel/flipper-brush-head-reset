@@ -3,7 +3,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-#define SONICLEAR_VERSION "1.14"
+#define SONICLEAR_VERSION "1.15"
 
 // ~3-month rated life: 0x5460 = 21600 s = 180 x 2-min sessions, the wear total at
 // which a smart toothbrush handle starts asking for a replacement head.
@@ -48,6 +48,16 @@ typedef enum {
 // The PWD_AUTH itself is never retried (it is sent exactly once).
 #define SONICLEAR_READ_RETRIES 6
 
+// Per-head PWD_AUTH guard (lives in the poller, so it spans every scan of an app session).
+// A timeout can hide a strike: the tag may have received a WRONG password and refused it,
+// with the refusal lost to a coupling drop. Until a head's password has been CONFIRMED by
+// one successful auth, at most this many unanswered attempts are allowed per app session
+// (worst case 2 hidden strikes of the tag's 3). Once confirmed, a timeout cannot be a strike
+// (a correct password is never refused) so retries are free. A real refusal blocks the head
+// for good (and is persisted to the SD card by the app).
+#define SONICLEAR_MAX_UNCONFIRMED_AUTH 2
+#define SONICLEAR_GUARD_SLOTS 8
+
 typedef enum {
     SoniclearOpRead, // read identity + counter, compute password (no write)
     SoniclearOpWrite, // read, authenticate, write counter = target, verify
@@ -86,6 +96,13 @@ typedef struct {
     // this head. Every further attempt burns one of the 3 AUTHLIM strikes -> never retry.
     bool auth_rejected;
     bool uid_mismatch; // restore: the placed head is not the one the record was saved from
+    // No PWD_AUTH was sent because the per-head guard forbids it (refused before, or too many
+    // unanswered attempts this session): see SONICLEAR_MAX_UNCONFIRMED_AUTH.
+    bool auth_blocked;
+    // Write ops: the head's NDEF URL is not one the model registry knows, so it is not
+    // authenticated at all (a foreign NTAG213 would take a strike from a wrong password).
+    bool unknown_brand;
+    bool life_not_restored; // restore: the counter was restored but the life field was not
     bool write_ok;
     bool verify_ok;
     const char* message; // optional status / error text

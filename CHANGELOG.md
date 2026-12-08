@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.15
+- **A timeout can hide a lockout strike — now accounted for.** A PWD_AUTH whose refusal
+  is lost to a coupling drop looks like "No tag answer" but still counts on the tag. Every
+  auth now goes through a per-head guard: until a head's password has been confirmed by
+  one successful auth, at most 2 unanswered attempts are allowed per app session; after
+  that the app refuses ("Blocked: no answer x2") without sending anything. Once
+  confirmed, re-authenticating after a drop is free (the Lock probe only does that then;
+  before, it makes one attempt per coupling window).
+- **A refused head is blocked for good.** Its UID is appended to
+  `apps_data/soniclear/auth_refused.txt` and loaded at start, so no password is ever sent
+  to it again, even after a restart ("STOP - head now blocked" / "Blocked: pwd refused").
+- **No password for unknown tags.** Every write op now reads the NDEF URL (two extra page
+  reads) and refuses to authenticate a head the model registry does not recognise
+  ("Unknown head (NDEF)"). Reading unknown heads still works.
+- **Restore writes the counter first** and reports a rated-life field it could not write
+  (page 33 is locked on every head tested) as "Restore OK / Life not restored" instead of
+  a failed restore. A record without a usable UID now says "UID NOT checked!" on the
+  confirm screen.
+- Back from a screen opened from **Advanced** returns to Advanced.
+- Docs no longer claim the lockout is "never reachable"; README documents the guard, the
+  Lock probe's tearing caveat and the basis of Set usage %.
+- CI: actions pinned to commit SHAs, ufbt pinned to 0.2.6. `fap_weburl` added.
+
 ## 1.14
 - **No more cross-thread read of the result.** The live "Resolved N/36" progress of the
   lock probe now comes from a counter the poller publishes, instead of the GUI timer

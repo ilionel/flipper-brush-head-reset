@@ -27,6 +27,10 @@
 
 #define SONICLEAR_DIR EXT_PATH("apps_data/soniclear")
 #define SONICLEAR_EXT ".soniclear"
+// Heads that refused their password (one UID per line). Loaded into the poller's auth guard
+// at start so a refused head is never authenticated again, even after an app restart.
+// Deleting the file lifts the block (only do that once the cause is understood).
+#define SONICLEAR_REFUSED_PATH SONICLEAR_DIR "/auth_refused.txt"
 
 typedef enum {
     SoniclearViewSubmenu,
@@ -93,6 +97,7 @@ typedef struct {
     uint16_t life_pct; // Set-life screen: selected rated-life multiplier (100-300%)
     uint8_t type_sel; // Set-type screen: selected brush-head type byte (0x01-0x16)
     char confirm_title[20]; // pending write label (confirm screen)
+    bool confirm_uid_unchecked; // restore from a record without a usable UID line
     bool saved; // report saved to SD
     bool details; // result screen: show the full per-field detail page
     SoniclearResult res;
@@ -126,6 +131,7 @@ typedef struct {
     uint16_t pending_life; // restore: rated-life to write alongside the counter (0 = none)
     uint8_t pending_uid[7]; // restore: the head the record belongs to
     bool pending_uid_set;
+    uint32_t back_view; // where Back from the work view returns (main or Advanced menu)
     uint8_t last_type; // type byte of the last full read (write ops do not re-read it)
     uint16_t last_life; // rated life of the last read head (0 = none yet -> default)
     // Bumped on every scan start and cancel. The Done event carries the generation it was
@@ -379,7 +385,12 @@ static void soniclear_work_draw(Canvas* canvas, void* model) {
             canvas_draw_str(canvas, 2, 26, line);
         }
         canvas_draw_str(canvas, 2, 38, "Place head flat, hold");
-        canvas_draw_str(canvas, 2, 48, "still. Lockout-safe.");
+        canvas_draw_str(
+            canvas,
+            2,
+            48,
+            (m->op == SoniclearOpRestore && m->confirm_uid_unchecked) ? "still. UID NOT checked!" :
+                                                                         "still. Auth guarded.");
         canvas_draw_str(canvas, 2, 62, "OK: write");
         canvas_draw_str(canvas, 100, 62, "Back");
         return;
@@ -518,13 +529,22 @@ static void soniclear_work_draw(Canvas* canvas, void* model) {
                  (m->op == SoniclearOpRestore)   ? "Restore OK" :
                  (m->write_seconds == 0)         ? "Reset OK -> 0%" :
                                                    "Write OK";
+            if(r->life_not_restored) hint = "Life not restored";
         } else if(r->uid_mismatch) {
             st = r->message;
             hint = "Place the saved head";
+        } else if(r->unknown_brand) {
+            // NDEF URL not in the registry: no password was sent
+            st = r->message;
+            hint = "Not authenticated";
+        } else if(r->auth_blocked) {
+            // the per-head guard refused to send a PWD_AUTH (nothing was sent)
+            st = r->message;
+            hint = "Nothing sent to head";
         } else if(r->auth_rejected) {
             // the tag answered "no": each retry burns one of its 3 lockout strikes
             st = r->message;
-            hint = "STOP - do not retry";
+            hint = "STOP - head now blocked";
         } else if(r->write_ok) {
             st = "Written, verify failed";
             hint = "Re-read to check";
@@ -534,7 +554,8 @@ static void soniclear_work_draw(Canvas* canvas, void* model) {
             st = r->message ? r->message : "Write failed";
             hint = r->message ? NULL : "Hold still, retry";
         } else {
-            // no answer to the auth: coupling dropped, nothing counted -> retry is safe
+            // no answer to the auth: usually a coupling drop; the guard caps how many of
+            // these are allowed before the password has been confirmed once
             st = r->message ? r->message : "No tag answer";
             hint = "Hold still, retry";
         }
@@ -662,6 +683,55 @@ static int soniclear_hex_nibble(char c) {
     if(c >= 'A' && c <= 'F') return c - 'A' + 10;
     if(c >= 'a' && c <= 'f') return c - 'a' + 10;
     return -1;
+}
+
+// Load the refused-password list into the poller's guard (see SONICLEAR_REFUSED_PATH).
+static void soniclear_load_refused(SoniclearApp* app) {
+    File* f = storage_file_alloc(app->storage);
+    if(storage_file_open(f, SONICLEAR_REFUSED_PATH, FSAM_READ, FSOM_OPEN_EXISTING)) {
+        char buf[16 * 32 + 1]; // up to 32 UIDs ("14 hex + newline"); more is never expected
+        size_t n = storage_file_read(f, buf, sizeof(buf) - 1);
+        buf[n] = '\0';
+        for(char* ln = buf; *ln;) {
+            uint8_t uid[7];
+            bool ok = true;
+            for(int i = 0; i < 7 && ok; i++) {
+                int hi = soniclear_hex_nibble(ln[i * 2]);
+                int lo = (hi < 0) ? -1 : soniclear_hex_nibble(ln[i * 2 + 1]);
+                if(lo < 0) ok = false;
+                else uid[i] = (uint8_t)((hi << 4) | lo);
+            }
+            if(ok) soniclear_poller_guard_reject(app->poller, uid);
+            char* nl = strchr(ln, '\n');
+            if(!nl) break;
+            ln = nl + 1;
+        }
+    }
+    storage_file_close(f);
+    storage_file_free(f);
+}
+
+// Append a head that just refused its password to the persistent list.
+static void soniclear_save_refused(SoniclearApp* app, const uint8_t* uid) {
+    storage_simply_mkdir(app->storage, SONICLEAR_DIR);
+    char ln[16];
+    snprintf(
+        ln,
+        sizeof(ln),
+        "%02X%02X%02X%02X%02X%02X%02X\n",
+        uid[0],
+        uid[1],
+        uid[2],
+        uid[3],
+        uid[4],
+        uid[5],
+        uid[6]);
+    File* f = storage_file_alloc(app->storage);
+    if(storage_file_open(f, SONICLEAR_REFUSED_PATH, FSAM_WRITE, FSOM_OPEN_APPEND)) {
+        storage_file_write(f, ln, strlen(ln));
+    }
+    storage_file_close(f);
+    storage_file_free(f);
 }
 
 // Parse a saved record. `seconds` (the wear counter) is required; `life` (the rated-life
@@ -846,8 +916,10 @@ static bool soniclear_custom_event_cb(void* context, uint32_t event) {
         app->last_life = r->life_seconds;
     }
     if(app->op == SoniclearOpWriteType && r->verify_ok) app->last_type = r->type_byte;
+    if(r->auth_rejected) soniclear_save_refused(app, r->uid); // never again, even after restart
     // A refused password ends the probe early: its map is not trustworthy, never keep it.
-    bool probe_done = (app->op == SoniclearOpProbe) && r->probe_ok && !r->auth_rejected;
+    bool probe_done = (app->op == SoniclearOpProbe) && r->probe_ok && !r->auth_rejected &&
+                      !r->auth_blocked;
     bool good = r->present && r->valid &&
                 (app->op == SoniclearOpRead || probe_done || (r->did_write && r->verify_ok));
     notification_message(app->notifications, good ? &sequence_success : &sequence_error);
@@ -962,6 +1034,9 @@ static void soniclear_handle_restore(SoniclearApp* app) {
         soniclear_confirm_write(app, SoniclearOpRestore, seconds, life, "Restore");
         memcpy(app->pending_uid, uid, sizeof(app->pending_uid));
         app->pending_uid_set = uid_ok;
+        // an old record without a UID line cannot be tied to a head: say so before OK
+        with_view_model(
+            app->work, SoniclearWorkModel * m, { m->confirm_uid_unchecked = !uid_ok; }, true);
     }
     furi_string_free(path);
 }
@@ -993,7 +1068,7 @@ static bool soniclear_work_input(InputEvent* event, void* context) {
             app->decode_after_read = false;
             app->scan_gen++; // a Done event already queued for this scan is now stale
         }
-        view_dispatcher_switch_to_view(app->view_dispatcher, SoniclearViewSubmenu);
+        view_dispatcher_switch_to_view(app->view_dispatcher, app->back_view);
         return true;
     }
     if(screen == SoniclearScreenSetLife) {
@@ -1070,6 +1145,7 @@ static bool soniclear_work_input(InputEvent* event, void* context) {
 
 static void soniclear_submenu_cb(void* context, uint32_t index) {
     SoniclearApp* app = context;
+    app->back_view = SoniclearViewSubmenu;
     switch(index) {
     case SoniclearMenuRead:
         app->save_after_read = false;
@@ -1100,6 +1176,7 @@ static void soniclear_submenu_cb(void* context, uint32_t index) {
 
 static void soniclear_advanced_cb(void* context, uint32_t index) {
     SoniclearApp* app = context;
+    app->back_view = SoniclearViewAdvanced; // Back from its screens returns to Advanced
     switch(index) {
     case SoniclearAdvSetLife:
         soniclear_open_set_life(app);
@@ -1181,6 +1258,8 @@ int32_t soniclear_app(void* p) {
     app->dialogs = furi_record_open(RECORD_DIALOGS);
     app->notifications = furi_record_open(RECORD_NOTIFICATION);
     app->poller = soniclear_poller_alloc();
+    app->back_view = SoniclearViewSubmenu;
+    soniclear_load_refused(app);
     app->timer = furi_timer_alloc(soniclear_timer_cb, FuriTimerTypePeriodic, app);
 
     app->view_dispatcher = view_dispatcher_alloc();

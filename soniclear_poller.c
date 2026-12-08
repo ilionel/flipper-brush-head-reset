@@ -6,7 +6,8 @@
 // reads / auth / writes synchronously and then stop the poller. The result is
 // written into a caller-owned SoniclearResult and the `done` callback fires once.
 //
-// Lockout safety lives here: see soniclear_write_counter().
+// Lockout safety lives here: every PWD_AUTH goes through soniclear_try_auth() and its
+// per-head guard; a head is only ever authenticated once its NDEF URL is recognised.
 
 #include "soniclear_poller.h"
 #include "soniclear_pwd.h"
@@ -18,6 +19,14 @@
 #include <nfc/nfc_poller.h>
 #include <nfc/protocols/mf_ultralight/mf_ultralight_poller.h>
 #include <nfc/protocols/iso14443_3a/iso14443_3a_poller.h>
+
+typedef struct {
+    uint8_t uid[7];
+    bool used;
+    bool confirmed; // a PWD_AUTH succeeded this session: the password is known good
+    bool rejected; // the tag refused the password: never authenticate this head again
+    uint8_t unconfirmed; // unanswered PWD_AUTHs sent before the password was confirmed
+} SoniclearAuthGuard;
 
 struct SoniclearPoller {
     Nfc* nfc;
@@ -35,6 +44,9 @@ struct SoniclearPoller {
     // OpProbe: resolved-page count, published for the UI's live progress. A single byte is
     // read/written atomically, so the GUI never has to touch the poller-owned result.
     volatile uint8_t probe_resolved;
+    // Per-head PWD_AUTH guard. Only the poller thread touches it while a scan runs, the GUI
+    // thread only between scans (soniclear_poller_guard_reject before a start).
+    SoniclearAuthGuard guard[SONICLEAR_GUARD_SLOTS];
     SoniclearResult* result;
     SoniclearPollerDone done;
     void* context;
@@ -58,7 +70,8 @@ void soniclear_poller_free(SoniclearPoller* instance) {
 // Read identity (UID, MFG), the wear counter, and compute the password. When
 // `read_ndef` is set, also read the NDEF URL to recognise the head family; that is
 // skipped on the write path to keep the read->auth window (and coupling time) short.
-static bool soniclear_read_identity(MfUltralightPoller* poller, SoniclearResult* r, bool read_ndef) {
+static bool
+    soniclear_read_identity(MfUltralightPoller* poller, SoniclearResult* r, bool read_extra) {
     MfUltralightPageReadCommandData d;
 
     // pages 0-3 -> UID (page0 bytes 0-2 + page1 bytes 0-3)
@@ -111,23 +124,21 @@ static bool soniclear_read_identity(MfUltralightPoller* poller, SoniclearResult*
     // refine the *name* (and provides the life only as a fallback for odd reads).
     r->brand = NULL;
     r->life_seconds = tag_life_ok ? tag_life : SONICLEAR_LIFE_SECONDS;
-    if(!read_ndef) return true;
+    // NDEF URL (pages 4-11) -> brand. Read on EVERY path: write ops refuse to authenticate
+    // a head whose URL is not in the registry. Two READs (4 pages each), a few ms. A failed
+    // read fails the whole identity read, so the caller's retry loop covers it.
     char ndef[32];
     memset(ndef, 0, sizeof(ndef));
-    bool ndef_ok = true;
-    if(mf_ultralight_poller_read_page(poller, 4, &d) == MfUltralightErrorNone) {
-        for(int i = 0; i < 4; i++) memcpy(ndef + i * 4, d.page[i].data, 4);
-    } else {
-        ndef_ok = false;
+    if(mf_ultralight_poller_read_page(poller, 4, &d) != MfUltralightErrorNone) return false;
+    for(int i = 0; i < 4; i++) memcpy(ndef + i * 4, d.page[i].data, 4);
+    if(mf_ultralight_poller_read_page(poller, 8, &d) != MfUltralightErrorNone) return false;
+    for(int i = 0; i < 4; i++) memcpy(ndef + 16 + i * 4, d.page[i].data, 4);
+    const SoniclearBrand* b = soniclear_identify_brand(ndef, sizeof(ndef));
+    if(b) {
+        r->brand = b->name;
+        if(!tag_life_ok) r->life_seconds = b->life_seconds;
     }
-    if(ndef_ok && mf_ultralight_poller_read_page(poller, 8, &d) == MfUltralightErrorNone) {
-        for(int i = 0; i < 4; i++) memcpy(ndef + 16 + i * 4, d.page[i].data, 4);
-        const SoniclearBrand* b = soniclear_identify_brand(ndef, sizeof(ndef));
-        if(b) {
-            r->brand = b->name;
-            if(!tag_life_ok) r->life_seconds = b->life_seconds;
-        }
-    }
+    if(!read_extra) return true;
 
     // Extra fields for the "Head fields" view. Best-effort; a miss never fails the read.
     // Page 31 (0x1F) byte 2 is the head type/colour code (open-source RE; not provable
@@ -155,8 +166,9 @@ static bool soniclear_read_identity(MfUltralightPoller* poller, SoniclearResult*
 // returns None only when the tag answers with a 2-byte PACK, i.e. it accepted the password
 // (it does NOT set auth_context.auth_success for direct callers -- that field is filled by
 // the firmware's own poller wrapper, not by this function). A successful auth also clears
-// the tag's failed-attempt (AUTHLIM) counter. We never retry the auth, so the 3-strikes
-// permanent lock can never be reached. Returns true and sets r->auth_ok on success.
+// the tag's failed-attempt (AUTHLIM) counter. Callers never call this directly: they go
+// through soniclear_try_auth(), which enforces the per-head guard. Returns true and sets
+// r->auth_ok on success.
 //
 // Any failure that is not a plain "no answer" (timeout / tag gone) is treated as a REFUSAL
 // and latched in r->auth_rejected: callers must then never send another PWD_AUTH. This errs
@@ -168,8 +180,9 @@ static bool soniclear_open_auth(MfUltralightPoller* poller, SoniclearResult* r) 
 
     MfUltralightError err = mf_ultralight_poller_auth_pwd(poller, &auth);
     if(err != MfUltralightErrorNone) {
-        // Timeout/NotPresent == the tag never answered: no AUTHLIM strike, re-placing and
-        // trying again is safe. Anything else means the tag answered "no".
+        // Timeout/NotPresent == no answer reached us. Usually the tag never got the command,
+        // but it may have refused it with the reply lost: soniclear_try_auth() counts these
+        // until the password is confirmed. Anything else means the tag answered "no".
         if(err == MfUltralightErrorTimeout || err == MfUltralightErrorNotPresent) {
             r->message = "No tag answer";
         } else {
@@ -180,6 +193,48 @@ static bool soniclear_open_auth(MfUltralightPoller* poller, SoniclearResult* r) 
     }
     r->auth_ok = true;
     return true;
+}
+
+static SoniclearAuthGuard* soniclear_guard_get(SoniclearPoller* instance, const uint8_t* uid) {
+    SoniclearAuthGuard* free_slot = NULL;
+    SoniclearAuthGuard* reusable = NULL;
+    for(size_t i = 0; i < SONICLEAR_GUARD_SLOTS; i++) {
+        SoniclearAuthGuard* g = &instance->guard[i];
+        if(g->used && memcmp(g->uid, uid, sizeof(g->uid)) == 0) return g;
+        if(!g->used && !free_slot) free_slot = g;
+        // a confirmed, clean head is the cheapest to forget (it can only be re-confirmed)
+        if(g->used && !g->rejected && g->unconfirmed == 0 && !reusable) reusable = g;
+    }
+    SoniclearAuthGuard* g = free_slot ? free_slot : reusable;
+    if(!g) return NULL; // every slot holds a risk record: refuse rather than forget one
+    memset(g, 0, sizeof(*g));
+    memcpy(g->uid, uid, sizeof(g->uid));
+    g->used = true;
+    return g;
+}
+
+// The ONLY way a PWD_AUTH is sent. Refuses (r->auth_blocked, nothing sent) for a head that
+// refused its password before, or that already had SONICLEAR_MAX_UNCONFIRMED_AUTH unanswered
+// attempts this session without ever being confirmed.
+static bool
+    soniclear_try_auth(SoniclearPoller* instance, MfUltralightPoller* poller, SoniclearResult* r) {
+    SoniclearAuthGuard* g = soniclear_guard_get(instance, r->uid);
+    if(!g || g->rejected || (!g->confirmed && g->unconfirmed >= SONICLEAR_MAX_UNCONFIRMED_AUTH)) {
+        r->auth_blocked = true;
+        r->message = (g && g->rejected) ? "Blocked: pwd refused" : "Blocked: no answer x2";
+        return false;
+    }
+    if(soniclear_open_auth(poller, r)) {
+        g->confirmed = true;
+        g->unconfirmed = 0;
+        return true;
+    }
+    if(r->auth_rejected) {
+        g->rejected = true;
+    } else if(!g->confirmed) {
+        g->unconfirmed++;
+    }
+    return false;
 }
 
 // Write the wear counter = `seconds` (LE16) at page 36, PRESERVING bytes 2-3 (the head's
@@ -245,25 +300,27 @@ static bool soniclear_put_life(MfUltralightPoller* poller, SoniclearResult* r, u
 }
 
 // Op wrappers: each opens exactly one auth session, then writes.
-static void
-    soniclear_write_counter(MfUltralightPoller* poller, SoniclearResult* r, uint16_t seconds) {
+static void soniclear_write_counter(
+    SoniclearPoller* instance, MfUltralightPoller* poller, SoniclearResult* r, uint16_t seconds) {
     r->did_write = true;
-    if(!soniclear_open_auth(poller, r)) return;
+    if(!soniclear_try_auth(instance, poller, r)) return;
     r->verify_ok = soniclear_put_counter(poller, r, seconds);
 }
 
-static void soniclear_write_life(MfUltralightPoller* poller, SoniclearResult* r, uint16_t life) {
+static void soniclear_write_life(
+    SoniclearPoller* instance, MfUltralightPoller* poller, SoniclearResult* r, uint16_t life) {
     r->did_write = true;
-    if(!soniclear_open_auth(poller, r)) return;
+    if(!soniclear_try_auth(instance, poller, r)) return;
     r->verify_ok = soniclear_put_life(poller, r, life);
 }
 
 // Write the brush-head type (page 31 byte 2) to `type`, preserving bytes 0,1,3. Same one-shot
 // auth discipline. Page 31 is writable (lock probe), so this is reversible (re-write the
 // original type). On success r->type_byte reflects the new value.
-static void soniclear_write_type(MfUltralightPoller* poller, SoniclearResult* r, uint8_t type) {
+static void soniclear_write_type(
+    SoniclearPoller* instance, MfUltralightPoller* poller, SoniclearResult* r, uint8_t type) {
     r->did_write = true;
-    if(!soniclear_open_auth(poller, r)) return;
+    if(!soniclear_try_auth(instance, poller, r)) return;
 
     MfUltralightPageReadCommandData d;
     if(mf_ultralight_poller_read_page(poller, SONICLEAR_TYPE_PAGE, &d) != MfUltralightErrorNone) {
@@ -286,20 +343,22 @@ static void soniclear_write_type(MfUltralightPoller* poller, SoniclearResult* r,
     if(r->verify_ok) r->type_byte = type;
 }
 
-// Restore a backed-up head: in one auth session, restore the rated life and then the wear
-// counter. The life is only rewritten when the record carries one AND it differs from what
-// is already on the tag (r->tag_life, from the identity read) -- so a normal restore never
-// touches page 33, and a head whose life field happens to be locked is not failed by a
-// no-op life write. The counter is the essential wear state and is always written; verify_ok
-// requires both writes (when each is needed), so a partial restore is reported honestly.
+// Restore a backed-up head: in one auth session, restore the wear counter FIRST (the
+// essential state; verify_ok reflects it), then the rated life -- only when the record
+// carries one AND it differs from the tag's (r->tag_life). Page 33 is write-locked on every
+// head tested so far, so that second write usually fails: it is reported separately
+// (r->life_not_restored) instead of turning a good counter restore into a failure.
 static void soniclear_write_restore(
-    MfUltralightPoller* poller, SoniclearResult* r, uint16_t seconds, uint16_t life) {
+    SoniclearPoller* instance,
+    MfUltralightPoller* poller,
+    SoniclearResult* r,
+    uint16_t seconds,
+    uint16_t life) {
     r->did_write = true;
-    if(!soniclear_open_auth(poller, r)) return;
+    if(!soniclear_try_auth(instance, poller, r)) return;
     bool need_life = (life != 0) && (life != r->tag_life);
-    bool life_ok = !need_life || soniclear_put_life(poller, r, life);
-    bool counter_ok = soniclear_put_counter(poller, r, seconds);
-    r->verify_ok = counter_ok && life_ok;
+    r->verify_ok = soniclear_put_counter(poller, r, seconds);
+    if(need_life && !soniclear_put_life(poller, r, life)) r->life_not_restored = true;
 }
 
 // One attempt at one page, like Set life: read it, then write the SAME bytes back, and
@@ -308,11 +367,21 @@ static void soniclear_write_restore(
 // read then succeeded so the card is coupled, and the write got a NAK from a present,
 // authenticated card -> genuine write-protection). Any timeout clears *auth_valid so the
 // next NAK is re-confirmed first. Returns Writable/Locked (conclusive) or NoAnswer (retry).
-static uint8_t
-    soniclear_probe_once(MfUltralightPoller* poller, SoniclearResult* r, uint8_t p, bool* auth_valid) {
+static uint8_t soniclear_probe_once(
+    SoniclearPoller* instance,
+    MfUltralightPoller* poller,
+    SoniclearResult* r,
+    uint8_t p,
+    bool* auth_valid) {
     if(!*auth_valid) {
-        if(r->auth_rejected) return SoniclearProbeNoAnswer; // never re-send a refused PWD
-        *auth_valid = soniclear_open_auth(poller, r); // re-confirm after a drop
+        // Re-authenticate after a drop only once the password is CONFIRMED (a confirmed
+        // password can never be refused, so this cannot cost a strike). Before that, one
+        // attempt per coupling window, made by soniclear_probe_session().
+        SoniclearAuthGuard* g = soniclear_guard_get(instance, r->uid);
+        if(r->auth_rejected || r->auth_blocked || !g || !g->confirmed) {
+            return SoniclearProbeNoAnswer;
+        }
+        *auth_valid = soniclear_try_auth(instance, poller, r); // re-confirm after a drop
         if(!*auth_valid) return SoniclearProbeNoAnswer;
     }
     MfUltralightPageReadCommandData d;
@@ -344,7 +413,7 @@ static const uint8_t k_probe_order[] = {33, 36, 31, 32, 34, 35, 37, 38, 39, 16, 
 // nothing on the tag.
 static unsigned
     soniclear_probe_session(SoniclearPoller* instance, MfUltralightPoller* poller, SoniclearResult* r) {
-    bool auth_valid = soniclear_open_auth(poller, r);
+    bool auth_valid = soniclear_try_auth(instance, poller, r);
     for(int pass = 0; pass < SONICLEAR_PROBE_PASSES; pass++) {
         bool all_done = true;
         for(size_t i = 0; i < sizeof(k_probe_order); i++) {
@@ -352,15 +421,15 @@ static unsigned
             if(r->probe[p] == SoniclearProbeWritable || r->probe[p] == SoniclearProbeLocked) {
                 continue; // already resolved -> never re-probe it
             }
-            if(r->auth_rejected) break; // password refused -> stop sending anything
-            uint8_t s = soniclear_probe_once(poller, r, p, &auth_valid);
+            if(r->auth_rejected || r->auth_blocked) break; // stop sending anything
+            uint8_t s = soniclear_probe_once(instance, poller, r, p, &auth_valid);
             if(s == SoniclearProbeWritable || s == SoniclearProbeLocked) {
                 r->probe[p] = s;
             } else {
                 all_done = false;
             }
         }
-        if(all_done || r->auth_rejected) break;
+        if(all_done || r->auth_rejected || r->auth_blocked) break;
         if(!auth_valid) break; // coupling gone for this window -> let the loop wait for the next
     }
     unsigned unresolved = 0;
@@ -408,7 +477,7 @@ static NfcCommand soniclear_poller_callback(NfcGenericEventEx event, void* conte
     // so every re-coupling of the head advances the map until it is complete (or capped).
     if(is_probe && instance->probe_started) {
         unsigned unresolved = soniclear_probe_session(instance, poller, r);
-        if(unresolved == 0 || r->auth_rejected ||
+        if(unresolved == 0 || r->auth_rejected || r->auth_blocked ||
            ++instance->probe_windows >= SONICLEAR_PROBE_MAX_WINDOWS) {
             soniclear_probe_finalize(r);
             if(instance->done) instance->done(instance->context);
@@ -420,9 +489,9 @@ static NfcCommand soniclear_poller_callback(NfcGenericEventEx event, void* conte
     // Reads can also miss on transient coupling; retrying them is safe (no AUTHLIM
     // cost) and lets a write proceed once a clean identity read lands.
     bool got_id = false;
-    bool read_ndef = (instance->op == SoniclearOpRead); // skip NDEF on the write path
+    bool read_extra = (instance->op == SoniclearOpRead); // write path: identity + NDEF only
     for(int attempt = 0; attempt < SONICLEAR_READ_RETRIES; attempt++) {
-        if(soniclear_read_identity(poller, r, read_ndef)) {
+        if(soniclear_read_identity(poller, r, read_extra)) {
             got_id = true;
             break;
         }
@@ -441,14 +510,20 @@ static NfcCommand soniclear_poller_callback(NfcGenericEventEx event, void* conte
         // Checked BEFORE any auth: a record from another head is never applied.
         r->uid_mismatch = true;
         r->message = "Wrong head (UID)";
+    } else if(instance->op != SoniclearOpRead && !r->brand) {
+        // Never send a password to a tag we do not recognise: a foreign NTAG213 whose MFG
+        // area happens to start with digits would take a strike from a wrong password.
+        r->unknown_brand = true;
+        r->message = "Unknown head (NDEF)";
     } else if(instance->op == SoniclearOpWrite) {
-        soniclear_write_counter(poller, r, instance->write_seconds);
+        soniclear_write_counter(instance, poller, r, instance->write_seconds);
     } else if(instance->op == SoniclearOpWriteLife) {
-        soniclear_write_life(poller, r, instance->write_seconds);
+        soniclear_write_life(instance, poller, r, instance->write_seconds);
     } else if(instance->op == SoniclearOpRestore) {
-        soniclear_write_restore(poller, r, instance->write_seconds, instance->write_life);
+        soniclear_write_restore(
+            instance, poller, r, instance->write_seconds, instance->write_life);
     } else if(instance->op == SoniclearOpWriteType) {
-        soniclear_write_type(poller, r, (uint8_t)instance->write_seconds);
+        soniclear_write_type(instance, poller, r, (uint8_t)instance->write_seconds);
     } else if(is_probe) {
         // First valid window: resume a prior map for the same head, then probe.
         if(instance->probe_seeded && memcmp(r->uid, instance->probe_seed_uid, 7) == 0) {
@@ -457,7 +532,7 @@ static NfcCommand soniclear_poller_callback(NfcGenericEventEx event, void* conte
         r->did_write = true;
         instance->probe_started = true;
         unsigned unresolved = soniclear_probe_session(instance, poller, r);
-        if(unresolved == 0 || r->auth_rejected ||
+        if(unresolved == 0 || r->auth_rejected || r->auth_blocked ||
            ++instance->probe_windows >= SONICLEAR_PROBE_MAX_WINDOWS) {
             soniclear_probe_finalize(r);
             if(instance->done) instance->done(instance->context);
@@ -510,6 +585,13 @@ void soniclear_poller_seed_probe(
 uint8_t soniclear_poller_probe_progress(SoniclearPoller* instance) {
     furi_assert(instance);
     return instance->probe_resolved;
+}
+
+void soniclear_poller_guard_reject(SoniclearPoller* instance, const uint8_t* uid) {
+    furi_assert(instance);
+    furi_assert(!instance->running);
+    SoniclearAuthGuard* g = soniclear_guard_get(instance, uid);
+    if(g) g->rejected = true;
 }
 
 void soniclear_poller_expect_uid(SoniclearPoller* instance, const uint8_t* uid) {
